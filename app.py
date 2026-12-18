@@ -14,7 +14,7 @@ from urllib.parse import urlparse, parse_qs
 st.set_page_config(page_title='HeartSense', layout='wide')
 
 # ==========================================
-# 1. 固定實驗設定與影片來源
+# 1. 固定實驗設定與影片來源（含預設事件標記）
 # ==========================================
 TPE = timezone(timedelta(hours=8))  # 台灣時間 UTC+8（無夏令時間，免額外套件）
 
@@ -23,24 +23,33 @@ STIMULUS_SEC = 300   # 5 分鐘影片觀看
 RECOVERY_SEC = 180   # 3 分鐘靜坐恢復
 TOTAL_SEC = BASELINE_SEC + STIMULUS_SEC + RECOVERY_SEC  # 單段 660 秒（11 分鐘）
 
-# 請替換為你們挑選的 3 支 YouTube 網址與開始時間
-# start_s、end_s 支援：整數秒數（如 95）或 '分:秒' / '時:分:秒' 字串（如 '1:35'）
-# end_s 填 None 時，會自動設定為 start_s + 300 秒
+# events 格式：
+#   - 填 {'at': '分:秒', 'label': '簡短標籤'}：at 為 YouTube 原始進度條時間，程式會自動扣除 start_s 換算
+#   - 若填純數字（如 49 或 {'at': 49, 'label': '...'}）：視為影片開播後的相對秒數
+#   - 僅落在相對 30～270 秒內的事件可進行前後 30 秒平均分析
 VIDEO_SOURCES = {
     '放鬆影片': {
         'url': 'https://www.youtube.com/watch?v=-n8rVRu8V2U',
         'start_s': '2:00',
         'end_s': None,
+        'events': [],
     },
     '搞笑影片': {
         'url': 'https://www.youtube.com/watch?v=AhzP1wiq9I8',
-        'start_s': '10:22',  # 影片總長 15:22，若要滿 300 秒可改為 '10:22'
+        'start_s': '10:23',  # 總長 15:22，若想剛好滿 300 秒可改為 '10:22'
         'end_s': None,
+        'events': [
+            # {'at': '11:30', 'label': '笑點 1'},
+        ],
     },
     '恐怖影片': {
         'url': 'https://www.youtube.com/watch?v=-DgWynYKiXI',
-        'start_s': '1:38',   # 1:36 起算會停在 6:36（剛好剪在 6:37 驚嚇點前 1 秒）
+        'start_s': '1:36',
         'end_s': None,
+        'events': [
+            # {'at': '2:25', 'label': '驚嚇點 1'},
+            # {'at': '3:43', 'label': '驚嚇點 2'},
+        ],
     },
 }
 VIDEO_CONDITIONS = list(VIDEO_SOURCES.keys())  # ['放鬆影片', '搞笑影片', '恐怖影片']
@@ -51,7 +60,7 @@ RESEARCHER_PWD = '0000'  # 研究員後台密碼（可自行修改）
 
 
 # ==========================================
-# 2. 資料庫與時間／網址工具函式
+# 2. 資料庫與時間／事件／網址工具函式
 # ==========================================
 def get_conn():
     con = sqlite3.connect('heartsense.db')
@@ -76,6 +85,51 @@ def to_seconds(val):
     for p in parts:
         total = total * 60 + p
     return max(0, total)
+
+
+def resolve_preset_events(cond_name, stim_sec=STIMULUS_SEC):
+    """將 VIDEO_SOURCES 中的預設事件統一換算成相對 Stimulus 起點的秒數"""
+    cfg = VIDEO_SOURCES.get(cond_name, {})
+    start_sec = to_seconds(cfg.get('start_s', 0)) or 0
+    resolved = []
+    for item in cfg.get('events', []):
+        if isinstance(item, dict):
+            at_val = item.get('at')
+            label = str(item.get('label', '')).strip()
+        else:
+            at_val = item
+            label = ''
+        if isinstance(at_val, str) and ':' in at_val:
+            rel_s = to_seconds(at_val) - start_sec
+        else:
+            rel_s = to_seconds(at_val)
+        if rel_s is not None and 0 <= rel_s <= stim_sec:
+            resolved.append({'rel_s': int(rel_s), 'label': label})
+    return resolved
+
+
+def format_event_input(ev_list):
+    parts = []
+    for e in ev_list:
+        s_val = int(round(e['rel_s']))
+        lbl = str(e.get('label', '')).strip()
+        parts.append(f'{s_val}={lbl}' if lbl else f'{s_val}')
+    return ', '.join(parts)
+
+
+def parse_event_input(text):
+    items = []
+    norm = (text or '').replace('，', ',').replace('＝', '=')
+    for tok in norm.split(','):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if '=' in tok:
+            sec_part, lbl = tok.split('=', 1)
+            items.append({'rel_s': float(sec_part.strip()), 'label': lbl.strip()})
+        else:
+            items.append({'rel_s': float(tok), 'label': ''})
+    return items
 
 
 def clean_youtube_url(url):
@@ -178,7 +232,7 @@ def resample_1hz_masked(t, y, t_start=0, t_end=TOTAL_SEC, max_gap_s=30.0):
     return grid, interp
 
 
-def analyze_irregular_segment(rel_t, bpm, events_rel_s=None,
+def analyze_irregular_segment(rel_t, bpm, events_in=None, offset_s=0.0,
                               b_sec=BASELINE_SEC, s_sec=STIMULUS_SEC, r_sec=RECOVERY_SEC,
                               max_gap_s=30.0):
     total_sec = b_sec + s_sec + r_sec
@@ -258,8 +312,15 @@ def analyze_irregular_segment(rel_t, bpm, events_rel_s=None,
         qc_level, qc_label = 'bad', '不足（有斷訊）'
 
     ev_out = []
-    for ev_t in (events_rel_s or []):
-        ev_val = float(ev_t)
+    ev_skipped = []
+    for item in (events_in or []):
+        if isinstance(item, dict):
+            raw_s = float(item['rel_s'])
+            lbl = str(item.get('label', '')).strip()
+        else:
+            raw_s = float(item)
+            lbl = ''
+        ev_val = raw_s + float(offset_s)
         if 30 <= ev_val <= s_sec - 30:
             ev_abs = b_sec + ev_val
             pre_v = y1[(grid >= ev_abs - 30) & (grid < ev_abs)]
@@ -269,10 +330,15 @@ def analyze_irregular_segment(rel_t, bpm, events_rel_s=None,
             if len(pre_v) >= 5 and len(post_v) >= 5:
                 ev_out.append({
                     'event_s': round(ev_val, 1),
+                    'label': lbl,
                     'pre_mean': round(float(np.mean(pre_v)), 1),
                     'post_mean': round(float(np.mean(post_v)), 1),
                     'diff': round(float(np.mean(post_v) - np.mean(pre_v)), 1),
                 })
+            else:
+                ev_skipped.append({'event_s': round(ev_val, 1), 'label': lbl, 'why': '該處資料斷訊'})
+        else:
+            ev_skipped.append({'event_s': round(ev_val, 1), 'label': lbl, 'why': '距頭尾不足 30 秒'})
 
     step_idx = np.arange(0, len(grid), 3)
     curve_grid = [
@@ -308,7 +374,7 @@ def analyze_irregular_segment(rel_t, bpm, events_rel_s=None,
         'qc_level': qc_level,
         'qc_label': qc_label,
     }
-    return metrics, ev_out, curve_grid, raw_pts
+    return metrics, ev_out, ev_skipped, curve_grid, raw_pts
 
 
 # ==========================================
@@ -414,12 +480,13 @@ def build_hr_svg(curve_grid, raw_pts, base_mean, events,
         for p in raw_pts
     )
     ev_svg = []
-    for ev in (events or []):
+    for idx, ev in enumerate(events or [], start=1):
         et = b_sec + float(ev['event_s'])
         if 0 <= et <= total:
             ex = sx(et)
             ev_svg.append(f'<line x1="{ex:.1f}" y1="{PT}" x2="{ex:.1f}" y2="{H-PB}" stroke="#EE3E68" stroke-width="1.4" stroke-dasharray="3,3"/>')
-            ev_svg.append(f'<circle cx="{ex:.1f}" cy="{PT+6}" r="3.5" fill="#EE3E68"/>')
+            ev_svg.append(f'<circle cx="{ex:.1f}" cy="{PT+8}" r="7" fill="#EE3E68"/>')
+            ev_svg.append(f'<text x="{ex:.1f}" y="{PT+11.5}" text-anchor="middle" font-size="8.5" font-weight="700" fill="#FFFFFF">{idx}</text>')
 
     x_svg = ''.join(
         f'<text x="{sx(xv):.1f}" y="{H-10}" text-anchor="middle" font-size="10" fill="#6B7280">{xv//60}:{xv%60:02d}</text>'
@@ -581,10 +648,23 @@ def build_olive_young_report(pid, created_at, results):
         qc_col = {'good': '#15803D', 'warn': '#B45309', 'bad': '#BE123C'}.get(m['qc_level'], '#4B5563')
         qc_bg = {'good': '#E8F8DC', 'warn': '#FEF3C7', 'bad': '#FFE4E6'}.get(m['qc_level'], '#F3F4F6')
         dt_desc = f"{m['min_dt']}–{m['max_dt']}s（中位數 {m['med_dt']}s）" if m['med_dt'] is not None else '資料不足'
+        off_s = r.get('video_offset_s', 0)
+        off_note = f"｜播放偏移 {off_s:+.0f}s" if off_s else ''
+
         ev_text = ''
         if r.get('events'):
-            ev_items = [f"{e['event_s']:.0f}s ({e['diff']:+.1f} BPM)" for e in r['events']]
-            ev_text = f'<div class="ev-line">📍 標記事件前後 30 秒變化：{"、".join(ev_items)}</div>'
+            ev_items = []
+            for idx, e in enumerate(r['events'], start=1):
+                lbl = html.escape(e.get('label', '').strip())
+                lbl_part = f' {lbl}' if lbl else ''
+                ev_items.append(f"#{idx}{lbl_part}（{e['event_s']:.0f}s，{e['diff']:+.1f} BPM）")
+            ev_text = f'<div class="ev-line">📍 預設事件前後 30 秒變化：{"、".join(ev_items)}</div>'
+
+        manual_ev = r.get('manual_events', [])
+        manual_text = ''
+        if manual_ev:
+            m_str = '、'.join(f'{x}s' for x in manual_ev)
+            manual_text = f'<div class="manual-line">⚠️ 現場干擾標記（相對影片開始）：{html.escape(m_str)}</div>'
 
         curve_sections.append(f'''
         <div class="curve-card">
@@ -594,9 +674,10 @@ def build_olive_young_report(pid, created_at, results):
           </div>
           {build_hr_svg(r['curve_grid'], r['raw_pts'], m['base_mean'], r.get('events', []))}
           <div class="qc-meta">
-            實際筆數 {m['n_raw']} 筆｜採樣間隔 {dt_desc}｜涵蓋率 B {m['cov_b']}% / S {m['cov_s']}% / R {m['cov_r']}%｜異常值 {m['n_outliers']} 筆
+            實際筆數 {m['n_raw']} 筆｜採樣間隔 {dt_desc}｜涵蓋率 B {m['cov_b']}% / S {m['cov_s']}% / R {m['cov_r']}%｜異常值 {m['n_outliers']} 筆{off_note}
           </div>
           {ev_text}
+          {manual_text}
         </div>''')
 
     quad_svg = build_quadrant_svg(ordered)
@@ -659,234 +740,47 @@ def build_olive_young_report(pid, created_at, results):
     margin-top: 3px;
     letter-spacing: 0.8px;
   }}
-  .content {{
-    padding: 24px 28px 32px;
-  }}
-  .id-row {{
-    display: flex;
-    justify-content: center;
-    align-items: center;
-    margin-bottom: 22px;
-  }}
-  .id-col {{
-    flex: 1;
-    text-align: center;
-  }}
-  .id-divider {{
-    width: 1px;
-    height: 36px;
-    background: #CBD5E1;
-  }}
-  .id-label {{
-    font-size: 12px;
-    font-weight: 700;
-    color: #4B5563;
-  }}
-  .id-val {{
-    font-size: 15px;
-    font-weight: 600;
-    margin-top: 4px;
-    color: #111827;
-  }}
-  .hero-grid {{
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 16px;
-    margin-bottom: 20px;
-  }}
-  .hero-card {{
-    border: 1.5px solid #E5E7EB;
-    border-radius: 18px;
-    padding: 20px 14px;
-    text-align: center;
-    background: #FFFFFF;
-  }}
-  .hero-card.yellow {{
-    background: #FFE885;
-    border-color: #FFE885;
-  }}
-  .hero-label {{
-    font-size: 14px;
-    font-weight: 700;
-    color: #374151;
-    margin-bottom: 10px;
-  }}
-  .hero-big {{
-    font-size: 26px;
-    font-weight: 800;
-    color: #111827;
-    letter-spacing: 0.3px;
-  }}
-  .hero-sub {{
-    font-size: 11px;
-    color: #6B7280;
-    margin-top: 6px;
-  }}
-  .focus-card {{
-    border: 1.5px solid #E5E7EB;
-    border-radius: 18px;
-    padding: 18px 20px;
-    margin-bottom: 26px;
-    text-align: center;
-  }}
-  .focus-title {{
-    font-size: 16px;
-    font-weight: 800;
-    margin-bottom: 14px;
-    color: #111827;
-  }}
-  .focus-grid {{
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 12px;
-  }}
-  .focus-item-label {{
-    font-size: 12px;
-    color: #4B5563;
-    margin-bottom: 7px;
-    font-weight: 600;
-  }}
-  .pill {{
-    display: inline-block;
-    padding: 7px 14px;
-    border-radius: 999px;
-    font-size: 12px;
-    font-weight: 700;
-    line-height: 1.2;
-  }}
-  .cat-block {{
-    margin-bottom: 22px;
-  }}
-  .cat-title {{
-    font-size: 16px;
-    font-weight: 800;
-    color: #111827;
-    margin-bottom: 10px;
-    padding-bottom: 4px;
-    border-bottom: 1.5px solid #F3F4F6;
-  }}
-  .metric-row {{
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 14px;
-    margin: 9px 0;
-  }}
-  .metric-name {{
-    font-size: 14px;
-    font-weight: 600;
-    color: #374151;
-    width: 42%;
-  }}
-  .slot-tag {{
-    font-size: 11px;
-    font-weight: 500;
-    color: #9CA3AF;
-  }}
-  .metric-pill {{
-    width: 58%;
-    text-align: center;
-    padding: 9px 12px;
-    border-radius: 10px;
-    font-size: 13px;
-    font-weight: 700;
-  }}
-  .quad-wrap {{
-    margin: 26px 0;
-    text-align: center;
-  }}
-  .quad-legend {{
-    display: flex;
-    justify-content: center;
-    gap: 16px;
-    margin-top: 8px;
-    font-size: 12px;
-    color: #4B5563;
-  }}
-  .leg-dot {{
-    display: inline-block;
-    width: 10px;
-    height: 10px;
-    border-radius: 50%;
-    margin-right: 5px;
-    vertical-align: middle;
-  }}
-  .subj-box {{
-    border: 1px solid #E5E7EB;
-    border-radius: 14px;
-    padding: 12px 14px;
-    margin-bottom: 10px;
-    background: #FCFCFB;
-  }}
-  .subj-title {{
-    font-size: 13.5px;
-    font-weight: 700;
-    margin-bottom: 8px;
-  }}
-  .subj-grid {{
-    display: grid;
-    grid-template-columns: repeat(5, 1fr);
-    gap: 8px;
-  }}
-  .subj-chip {{
-    background: #FFFFFF;
-    border: 1px solid #E5E7EB;
-    border-radius: 10px;
-    padding: 6px 4px;
-    text-align: center;
-  }}
+  .content {{ padding: 24px 28px 32px; }}
+  .id-row {{ display: flex; justify-content: center; align-items: center; margin-bottom: 22px; }}
+  .id-col {{ flex: 1; text-align: center; }}
+  .id-divider {{ width: 1px; height: 36px; background: #CBD5E1; }}
+  .id-label {{ font-size: 12px; font-weight: 700; color: #4B5563; }}
+  .id-val {{ font-size: 15px; font-weight: 600; margin-top: 4px; color: #111827; }}
+  .hero-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 20px; }}
+  .hero-card {{ border: 1.5px solid #E5E7EB; border-radius: 18px; padding: 20px 14px; text-align: center; background: #FFFFFF; }}
+  .hero-card.yellow {{ background: #FFE885; border-color: #FFE885; }}
+  .hero-label {{ font-size: 14px; font-weight: 700; color: #374151; margin-bottom: 10px; }}
+  .hero-big {{ font-size: 26px; font-weight: 800; color: #111827; letter-spacing: 0.3px; }}
+  .hero-sub {{ font-size: 11px; color: #6B7280; margin-top: 6px; }}
+  .focus-card {{ border: 1.5px solid #E5E7EB; border-radius: 18px; padding: 18px 20px; margin-bottom: 26px; text-align: center; }}
+  .focus-title {{ font-size: 16px; font-weight: 800; margin-bottom: 14px; color: #111827; }}
+  .focus-grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }}
+  .focus-item-label {{ font-size: 12px; color: #4B5563; margin-bottom: 7px; font-weight: 600; }}
+  .pill {{ display: inline-block; padding: 7px 14px; border-radius: 999px; font-size: 12px; font-weight: 700; line-height: 1.2; }}
+  .cat-block {{ margin-bottom: 22px; }}
+  .cat-title {{ font-size: 16px; font-weight: 800; color: #111827; margin-bottom: 10px; padding-bottom: 4px; border-bottom: 1.5px solid #F3F4F6; }}
+  .metric-row {{ display: flex; align-items: center; justify-content: space-between; gap: 14px; margin: 9px 0; }}
+  .metric-name {{ font-size: 14px; font-weight: 600; color: #374151; width: 42%; }}
+  .slot-tag {{ font-size: 11px; font-weight: 500; color: #9CA3AF; }}
+  .metric-pill {{ width: 58%; text-align: center; padding: 9px 12px; border-radius: 10px; font-size: 13px; font-weight: 700; }}
+  .quad-wrap {{ margin: 26px 0; text-align: center; }}
+  .quad-legend {{ display: flex; justify-content: center; gap: 16px; margin-top: 8px; font-size: 12px; color: #4B5563; }}
+  .leg-dot {{ display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; vertical-align: middle; }}
+  .subj-box {{ border: 1px solid #E5E7EB; border-radius: 14px; padding: 12px 14px; margin-bottom: 10px; background: #FCFCFB; }}
+  .subj-title {{ font-size: 13.5px; font-weight: 700; margin-bottom: 8px; }}
+  .subj-grid {{ display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; }}
+  .subj-chip {{ background: #FFFFFF; border: 1px solid #E5E7EB; border-radius: 10px; padding: 6px 4px; text-align: center; }}
   .sc-lb {{ display: block; font-size: 11px; color: #6B7280; }}
   .sc-val {{ font-size: 15px; font-weight: 800; color: #111827; }}
   .sc-diff {{ font-size: 11px; color: #16A34A; margin-left: 2px; font-weight: 600; }}
-  .reason-note {{
-    margin-top: 8px;
-    font-size: 12px;
-    color: #4B5563;
-    background: #F9FAFB;
-    padding: 6px 10px;
-    border-radius: 8px;
-  }}
-  .curve-card {{
-    border: 1px solid #E5E7EB;
-    border-radius: 16px;
-    padding: 14px 16px;
-    margin-bottom: 14px;
-    break-inside: avoid;
-  }}
-  .curve-head {{
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 6px;
-    font-size: 14px;
-  }}
-  .qc-badge {{
-    font-size: 11px;
-    font-weight: 700;
-    padding: 4px 10px;
-    border-radius: 999px;
-  }}
-  .qc-meta {{
-    font-size: 11px;
-    color: #6B7280;
-    margin-top: 6px;
-  }}
-  .ev-line {{
-    font-size: 12px;
-    color: #BE123C;
-    margin-top: 4px;
-    font-weight: 600;
-  }}
-  .disclaimer {{
-    margin-top: 22px;
-    padding: 14px 16px;
-    border-radius: 14px;
-    background: #F8FAF6;
-    border: 1px solid #DCEFC8;
-    font-size: 12px;
-    line-height: 1.6;
-    color: #4B5563;
-  }}
+  .reason-note {{ margin-top: 8px; font-size: 12px; color: #4B5563; background: #F9FAFB; padding: 6px 10px; border-radius: 8px; }}
+  .curve-card {{ border: 1px solid #E5E7EB; border-radius: 16px; padding: 14px 16px; margin-bottom: 14px; break-inside: avoid; }}
+  .curve-head {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-size: 14px; }}
+  .qc-badge {{ font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 999px; }}
+  .qc-meta {{ font-size: 11px; color: #6B7280; margin-top: 6px; }}
+  .ev-line {{ font-size: 12px; color: #BE123C; margin-top: 5px; font-weight: 600; }}
+  .manual-line {{ font-size: 11.5px; color: #B45309; margin-top: 4px; }}
+  .disclaimer {{ margin-top: 22px; padding: 14px 16px; border-radius: 14px; background: #F8FAF6; border: 1px solid #DCEFC8; font-size: 12px; line-height: 1.6; color: #4B5563; }}
   @media (max-width: 560px) {{
     .hero-grid, .focus-grid {{ grid-template-columns: 1fr; }}
     .subj-grid {{ grid-template-columns: repeat(3, 1fr); }}
@@ -999,12 +893,13 @@ defaults = {
     'vid_idx': 0,            # 0, 1, 2
     'sub_stage': 'pre',      # pre -> baseline -> stimulus -> recovery -> post
     'stage_start_epoch': None,
-    'recorded_events': [[], [], []],
+    'manual_events': [[], [], []],         # 現場突發干擾標記（如咳嗽、跳廣告、手錶滑掉）
     'baseline_clocks': ['', '', ''],       # 'HH:MM:SS'
     'baseline_datetimes': ['', '', ''],    # 'YYYY-MM-DD HH:MM:SS' (台灣時間 UTC+8)
     'pre_ratings': [None, None, None],
     'post_ratings': [None, None, None],
     'reasons': ['', '', ''],
+    'session_nonce': 0,
 }
 for k, v in defaults.items():
     if k not in st.session_state:
@@ -1012,8 +907,10 @@ for k, v in defaults.items():
 
 
 def reset_session():
+    next_nonce = st.session_state.get('session_nonce', 0) + 1
     for k, v in defaults.items():
         st.session_state[k] = json.loads(json.dumps(v))
+    st.session_state['session_nonce'] = next_nonce
 
 
 def advance_substage():
@@ -1033,7 +930,7 @@ def advance_substage():
 # 6. 計時面板（Fragment 局部每秒更新，避免影片閃斷）
 # ==========================================
 @st.fragment(run_every=1)
-def render_timer_fragment(dur_sec, stage_start_epoch, show_event_btn=False, vid_idx=0):
+def render_timer_fragment(dur_sec, stage_start_epoch, vid_idx=0):
     elapsed = max(0, int(time.time() - stage_start_epoch))
     remaining = max(0, dur_sec - elapsed)
 
@@ -1044,13 +941,6 @@ def render_timer_fragment(dur_sec, stage_start_epoch, show_event_btn=False, vid_
         st.session_state['baseline_clocks'][vid_idx] or '-'
     )
     st.progress(min(1.0, elapsed / dur_sec))
-
-    if show_event_btn:
-        if st.button('📍 研究員標記：記錄目前關鍵事件秒數'):
-            st.session_state['recorded_events'][vid_idx].append(elapsed)
-        ev_list = st.session_state['recorded_events'][vid_idx]
-        if ev_list:
-            st.caption('已標記秒數（相對影片開始）：' + ', '.join(f'{x}s' for x in ev_list))
 
     if remaining <= 0:
         advance_substage()
@@ -1074,7 +964,7 @@ with st.sidebar:
 
 
 # ==========================================
-# 模式 A：受試者盲測實驗流程（隱藏影片類型）
+# 模式 A：受試者盲測實驗流程（隱藏影片類型與預設標記）
 # ==========================================
 if mode == '受試者實驗流程':
     st.title('HeartSense 個人情緒覺察實驗')
@@ -1088,6 +978,7 @@ if mode == '受試者實驗流程':
             if not pid_in.strip():
                 st.error('請先填寫匿名受試者編號！')
             else:
+                st.session_state['session_nonce'] += 1
                 st.session_state['pid'] = pid_in.strip()
                 st.session_state['order'] = random.sample(VIDEO_CONDITIONS, len(VIDEO_CONDITIONS))
                 st.session_state['vid_idx'] = 0
@@ -1125,7 +1016,7 @@ if mode == '受試者實驗流程':
                     now_dt = now_tpe()
                     st.session_state['baseline_clocks'][vi] = now_dt.strftime('%H:%M:%S')
                     st.session_state['baseline_datetimes'][vi] = now_dt.strftime('%Y-%m-%d %H:%M:%S')
-                    st.session_state['recorded_events'][vi] = []
+                    st.session_state['manual_events'][vi] = []
                     st.session_state['stage_start_epoch'] = time.time()
                     st.session_state['sub_stage'] = 'baseline'
                     st.rerun()
@@ -1133,7 +1024,7 @@ if mode == '受試者實驗流程':
         elif sub == 'baseline':
             st.subheader(f'{slot}｜第一階段：安靜靜坐（3 分鐘）')
             st.warning('請保持安靜坐姿放鬆休息，不交談、不滑手機，靜待倒數結束自動播放影片。')
-            render_timer_fragment(BASELINE_SEC, st.session_state['stage_start_epoch'], show_event_btn=False, vid_idx=vi)
+            render_timer_fragment(BASELINE_SEC, st.session_state['stage_start_epoch'], vid_idx=vi)
 
         elif sub == 'stimulus':
             st.subheader(f'{slot}｜第二階段：影片播放（5 分鐘）')
@@ -1151,12 +1042,12 @@ if mode == '受試者實驗流程':
             else:
                 st.error('影片連結尚未設定，請研究員於 app.py 的 VIDEO_SOURCES 填入正確 YouTube 網址。')
 
-            render_timer_fragment(STIMULUS_SEC, st.session_state['stage_start_epoch'], show_event_btn=True, vid_idx=vi)
+            render_timer_fragment(STIMULUS_SEC, st.session_state['stage_start_epoch'], vid_idx=vi)
 
         elif sub == 'recovery':
             st.subheader(f'{slot}｜第三階段：安靜恢復（3 分鐘）')
             st.warning('影片已結束。請繼續安靜坐著休息，暫勿交談或填問卷，以免影響心率恢復。')
-            render_timer_fragment(RECOVERY_SEC, st.session_state['stage_start_epoch'], show_event_btn=False, vid_idx=vi)
+            render_timer_fragment(RECOVERY_SEC, st.session_state['stage_start_epoch'], vid_idx=vi)
 
         elif sub == 'post':
             st.subheader(f'{slot}｜實驗後：回想剛才觀看影片時的實際感受')
@@ -1179,8 +1070,14 @@ if mode == '受試者實驗流程':
                     st.rerun()
 
         if sub in ('baseline', 'stimulus', 'recovery'):
-            with st.expander('研究員快捷控制（僅測試跳過用）'):
-                if st.button('⏭️ 跳過目前階段', key=f'skip_{vi}_{sub}'):
+            with st.expander('研究員快捷控制（跳過階段／記錄現場干擾）'):
+                if sub == 'stimulus':
+                    if st.button('⚠️ 記錄當下干擾秒數（咳嗽／講話／跳廣告等）', key=f'note_{vi}'):
+                        el = max(0, int(time.time() - st.session_state['stage_start_epoch']))
+                        st.session_state['manual_events'][vi].append(el)
+                    if st.session_state['manual_events'][vi]:
+                        st.caption('已記錄干擾秒數：' + ', '.join(f'{x}s' for x in st.session_state['manual_events'][vi]))
+                if st.button('⏭️ 跳過目前階段（僅測試用）', key=f'skip_{vi}_{sub}'):
                     advance_substage()
                     st.rerun()
 
@@ -1188,11 +1085,11 @@ if mode == '受試者實驗流程':
         st.success(f"🎉 感謝 **{st.session_state['pid']}** 完成全部 3 段實驗與問卷！請將電腦交還給研究人員進行心率匯入與結果報告生成。")
         summary_rows = []
         for i, sl in enumerate(SLOT_LABELS):
-            ev_s = ', '.join(f'{x}s' for x in st.session_state['recorded_events'][i]) or '無'
+            m_s = ', '.join(f'{x}s' for x in st.session_state['manual_events'][i]) or '無'
             summary_rows.append({
                 '盲測順序': sl,
                 'Baseline 開始（台灣 UTC+8）': st.session_state['baseline_datetimes'][i],
-                '標記事件': ev_s,
+                '現場干擾標記': m_s,
             })
         st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
         st.caption('👉 請研究人員從左側邊欄切換至「研究員分析與報告後台」上傳 CSV 檔案。')
@@ -1214,6 +1111,7 @@ else:
         with tab_import:
             with st.expander('🧪 快速預覽示範（想先用附件舊 CSV 看報告外觀，點這裡帶入示範問卷）'):
                 if st.button('帶入 3 段示範問卷資料'):
+                    st.session_state['session_nonce'] += 1
                     st.session_state['pid'] = 'DEMO01'
                     st.session_state['order'] = ['放鬆影片', '搞笑影片', '恐怖影片']
                     st.session_state['baseline_datetimes'] = [
@@ -1233,7 +1131,7 @@ else:
                         {'愉悅': 2, '喚醒': 8, '緊張': 6, '興奮': 5, '放鬆': 1},
                     ]
                     st.session_state['reasons'] = ['畫面節奏舒緩', '中間橋段很好笑', '突然跳出嚇一跳']
-                    st.session_state['recorded_events'] = [[], [90], [120, 210]]
+                    st.session_state['manual_events'] = [[], [], []]
                     st.session_state['phase'] = 'done'
                     st.rerun()
 
@@ -1245,7 +1143,7 @@ else:
 
             pid_cur = st.text_input('匿名受試者編號', value=st.session_state['pid'])
             if has_session:
-                st.success('✅ 已載入本場次 3 段盲測問卷（順序僅在此後台揭曉）')
+                st.success('✅ 已載入本場次 3 段盲測問卷（預設影片事件已從 VIDEO_SOURCES 自動帶入）')
             else:
                 st.info('尚未完成受試者 3 段盲測問卷（可先回受試者流程完成，或展開上方「快速預覽示範」測試 CSV）。')
 
@@ -1273,40 +1171,66 @@ else:
                         st.warning('偵測為舊版相對秒數 CSV（`time_s, heart_rate_bpm`），僅建議用於單段測試。')
 
                     if has_session and fmt == 'timestamp':
-                        st.subheader('確認 3 段影片的 Baseline 開始時間（台灣時間 UTC+8）')
-                        st.caption('系統已自動帶入實驗紀錄時間，若要套用舊 CSV 測試，可在此直接修改 `YYYY-MM-DD HH:MM:SS`。')
-                        start_inputs = []
-                        ev_inputs = []
+                        st.subheader('確認 3 段影片的 Baseline 開始時間與預設事件')
+                        st.caption('預設事件欄位已自動換算為「影片開播後的相對秒數」（格式：`秒數=標籤`，逗號分隔）。若現場晚按播放或有廣告，請在右側填「播放偏移（秒）」。')
+                        nonce = st.session_state['session_nonce']
+                        start_inputs, ev_inputs, offset_inputs = [], [], []
+
+                        h1, h2, h3, h4 = st.columns([1.2, 1.8, 2.0, 1.0])
+                        h1.caption('盲測對應')
+                        h2.caption('Baseline 開始（UTC+8）')
+                        h3.caption('預設事件（相對秒數=標籤）')
+                        h4.caption('播放偏移（秒）')
+
                         for i in range(3):
                             cond_name = st.session_state['order'][i]
-                            c1, c2, c3 = st.columns([1.2, 2, 1.8])
+                            preset_str = format_event_input(resolve_preset_events(cond_name))
+                            c1, c2, c3, c4 = st.columns([1.2, 1.8, 2.0, 1.0])
                             c1.markdown(f"**{SLOT_LABELS[i]} → {cond_name}**")
                             dt_str = c2.text_input(
                                 f'{SLOT_LABELS[i]} Baseline 開始時間',
                                 value=st.session_state['baseline_datetimes'][i],
-                                key=f'imp_dt_{i}',
+                                key=f'imp_dt_{nonce}_{i}',
                                 label_visibility='collapsed'
                             )
                             ev_str = c3.text_input(
-                                f'{SLOT_LABELS[i]} 事件秒數',
-                                value=','.join(map(str, st.session_state['recorded_events'][i])),
-                                placeholder='事件秒數（逗號分隔）',
-                                key=f'imp_ev_{i}',
+                                f'{SLOT_LABELS[i]} 預設事件',
+                                value=preset_str,
+                                placeholder='無預設事件（或填 49=驚嚇點1）',
+                                key=f'imp_ev_{nonce}_{i}',
+                                label_visibility='collapsed'
+                            )
+                            off_val = c4.number_input(
+                                f'{SLOT_LABELS[i]} 播放偏移秒數',
+                                value=0.0,
+                                step=1.0,
+                                key=f'imp_off_{nonce}_{i}',
                                 label_visibility='collapsed'
                             )
                             start_inputs.append(dt_str.strip())
                             ev_inputs.append(ev_str.strip())
+                            offset_inputs.append(float(off_val))
+
+                            if st.session_state['manual_events'][i]:
+                                m_txt = ', '.join(f'{x}s' for x in st.session_state['manual_events'][i])
+                                st.caption(f"↳ {SLOT_LABELS[i]} 現場干擾標記：{m_txt}")
 
                         if st.button('🔬 分析 3 段影片並生成報告', type='primary'):
                             results = []
+                            skipped_msgs = []
                             for i in range(3):
                                 cond_name = st.session_state['order'][i]
                                 dt_naive = datetime.strptime(start_inputs[i], '%Y-%m-%d %H:%M:%S')
                                 t0 = dt_naive.replace(tzinfo=TPE)
                                 rel_t = (parsed_df['dt_tpe'] - pd.Timestamp(t0)).dt.total_seconds().to_numpy()
                                 bpm_arr = parsed_df['bpm'].to_numpy()
-                                ev_list = [float(x) for x in ev_inputs[i].split(',') if x.strip()]
-                                m, ev_out, curve_grid, raw_pts = analyze_irregular_segment(rel_t, bpm_arr, ev_list)
+                                ev_parsed = parse_event_input(ev_inputs[i])
+                                m, ev_out, ev_skipped, curve_grid, raw_pts = analyze_irregular_segment(
+                                    rel_t, bpm_arr, ev_parsed, offset_s=offset_inputs[i]
+                                )
+                                for sk in ev_skipped:
+                                    lbl_s = f" {sk['label']}" if sk.get('label') else ''
+                                    skipped_msgs.append(f"{cond_name}（{sk['event_s']:.0f}s{lbl_s}：{sk['why']}）")
                                 results.append({
                                     'slot': SLOT_LABELS[i],
                                     'condition': cond_name,
@@ -1315,7 +1239,9 @@ else:
                                     'pre': st.session_state['pre_ratings'][i],
                                     'post': st.session_state['post_ratings'][i],
                                     'reason': st.session_state['reasons'][i],
+                                    'video_offset_s': offset_inputs[i],
                                     'events': ev_out,
+                                    'manual_events': list(st.session_state['manual_events'][i]),
                                     'curve_grid': curve_grid,
                                     'raw_pts': raw_pts,
                                 })
@@ -1329,6 +1255,8 @@ else:
                             con.commit()
                             report_html = build_olive_young_report(pid_cur.strip(), created_str, results)
                             st.success('✅ 已完成分析並寫入資料庫（提醒：雲端免費版休眠會清空暫存，請立刻下載下方報告檔案）！')
+                            if skipped_msgs:
+                                st.warning('以下事件未納入前後 30 秒計算：' + '、'.join(skipped_msgs))
                             st.download_button(
                                 '⬇️ 下載精美 HTML 報告（開啟後可一鍵列印存成 PDF）',
                                 data=report_html.encode('utf-8'),
@@ -1369,16 +1297,24 @@ else:
                     rec_data = json.loads(raw_json)
                     for item in rec_data['results']:
                         m = item['metrics']
+                        ev_summary = '; '.join(
+                            f"{e.get('label', '')}@{e['event_s']}s({e['diff']:+.1f})"
+                            for e in item.get('events', [])
+                        )
+                        manual_summary = ','.join(map(str, item.get('manual_events', [])))
                         row_dict = {
                             'pid': rec_pid,
                             'created_at_tpe': rec_time,
                             'order_slot': item['slot'],
                             'condition': item['condition'],
                             'baseline_start_tpe': item.get('start_label', ''),
+                            'video_offset_s': item.get('video_offset_s', 0),
                             **{f'pre_{k}': item['pre'][k] for k in EMOTION_LABELS},
                             **{f'post_{k}': item['post'][k] for k in EMOTION_LABELS},
                             **{f'diff_{k}': item['post'][k] - item['pre'][k] for k in EMOTION_LABELS},
                             'reason': item.get('reason', ''),
+                            'preset_events_summary': ev_summary,
+                            'manual_artifact_s': manual_summary,
                             **m,
                         }
                         flat.append(row_dict)
