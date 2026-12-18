@@ -16,18 +16,18 @@ st.set_page_config(page_title='HeartSense v2', layout='wide')
 # end_s 填 None 時，會自動計算為 start_s + 左側「Stimulus 影片播放」秒數
 VIDEO_SOURCES = {
     '放鬆影片': {
-        'url': 'https://www.youtube.com/watch?v=放鬆影片ID',
-        'start_s': '0:00',
+        'url': 'https://www.youtube.com/watch?v=-n8rVRu8V2U',
+        'start_s': '2:00',
         'end_s': None,
     },
     '搞笑影片': {
-        'url': 'https://www.youtube.com/watch?v=搞笑影片ID',
-        'start_s': '1:35',
+        'url': 'https://www.youtube.com/watch?v=AhzP1wiq9I8',
+        'start_s': '10:23',
         'end_s': None,
     },
     '恐怖影片': {
-        'url': 'https://www.youtube.com/watch?v=恐怖影片ID',
-        'start_s': 120,
+        'url': 'https://www.youtube.com/watch?v=-DgWynYKiXI',
+        'start_s': '1:36',
         'end_s': None,
     },
 }
