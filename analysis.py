@@ -1,269 +1,197 @@
 import numpy as np
 import pandas as pd
+BASELINE_SEC = STIMULUS_SEC = RECOVERY_SEC = 180
+TOTAL_SEC = 540
 
-def analyze(df,b=180,s=300,r=240):
-    d=df[['time_s','heart_rate_bpm']].apply(pd.to_numeric,errors='coerce').dropna().sort_values('time_s')
-    if d.time_s.duplicated().any(): raise ValueError('時間重複')
-    if not d.heart_rate_bpm.between(25,240).all(): raise ValueError('心率超出品質檢查範圍，請確認原始資料')
-    phases=[d[(d.time_s>=a)&(d.time_s<z)].copy() for a,z in [(0,b),(b,b+s),(b+s,b+s+r)]]
-    for p,length in zip(phases,[b,s,r]):
-        if len(p)<2 or len(p)/(length/5)<.8 or p.time_s.diff().max()>10: raise ValueError('資料不足或時間缺口過大')
-    base,stim,rec=phases; ref=base.heart_rate_bpm.mean()
-    for p in phases: p['delta']=p.heart_rate_bpm-ref
-    def auc(p,absolute=False):
-        y=p.delta.to_numpy(); dt=np.diff(p.time_s); a=y[:-1]; z=y[1:]
-        if not absolute: return float(np.sum(dt*(a+z)/2))
-        same=a*z>=0; den=np.abs(a)+np.abs(z); cross=np.divide(a*a+z*z,2*den,out=np.zeros_like(den),where=den>0)
-        return float(np.sum(dt*np.where(same,den/2,cross)))
-    recovery=None
-    for i in range(len(rec)):
-        t=rec.time_s.iloc[i]; w=rec[(rec.time_s>=t)&(rec.time_s<=t+30)]
-        if len(w)>=7 and w.time_s.iloc[-1]-t>=30 and w.time_s.diff().max()<=5.01 and (w.delta.abs()<=5).all(): recovery=float(t-b-s); break
-    slope=stim.delta.diff()/stim.time_s.diff(); span=stim.time_s.iloc[-1]-stim.time_s.iloc[0]
-    m={'baseline':ref,'stimulus':stim.heart_rate_bpm.mean(),'recovery_mean':rec.heart_rate_bpm.mean(),'mean_delta':stim.delta.mean(),'peak_delta':stim.delta.max(),'min_delta':stim.delta.min(),'absolute_mean':stim.delta.abs().mean(),'percent_change':100*stim.delta.mean()/ref,'sd_baseline':base.heart_rate_bpm.std(),'sd':stim.heart_rate_bpm.std(),'sd_recovery':rec.heart_rate_bpm.std(),'auc':auc(stim),'absolute_auc':auc(stim,True),'normalized_auc':auc(stim)/span,'max_slope':slope.max(),'min_slope':slope.min(),'peak_time':stim.loc[stim.delta.idxmax(),'time_s']-b,'recovery_time':recovery,'recovery_auc':auc(rec),'recovery_delta':rec.delta.mean(),'coverage':min(100,100*sum(map(len,phases))/((b+s+r)/5))}
-    return m,pd.concat(phases)
+def resample_1hz_masked(t, y, t_start=0, t_end=TOTAL_SEC, max_gap_s=30.0):
+    grid = np.arange(t_start, t_end + 1, 1.0, dtype=float)
+    if len(t) == 0:
+        return grid, np.full_like(grid, np.nan)
+    if len(t) == 1:
+        res = np.full_like(grid, np.nan)
+        res[np.isclose(grid, t[0])] = y[0]
+        return grid, res
 
-def event_analysis(d,t):
-    pre=d[(d.time_s>=t-30)&(d.time_s<t)]; post=d[(d.time_s>=t)&(d.time_s<t+30)]
-    if len(pre)<5 or len(post)<5:return None
-    return {'event_time':t,'mean_change':post.heart_rate_bpm.mean()-pre.heart_rate_bpm.mean(),'peak_latency':post.loc[post.heart_rate_bpm.idxmax(),'time_s']-t}
+    interp = np.interp(grid, t, y)
+    edge_margin = 0.0
+    interp[(grid < t[0] - edge_margin) | (grid > t[-1] + edge_margin)] = np.nan
+
+    for i, gap in enumerate(np.diff(t)):
+        if gap > max_gap_s:
+            interp[(grid > t[i]) & (grid < t[i + 1])] = np.nan
+    return grid, interp
 
 
+def analyze_irregular_segment(rel_t, bpm, events_in=None, offset_s=0.0,
+                              b_sec=BASELINE_SEC, s_sec=STIMULUS_SEC, r_sec=RECOVERY_SEC,
+                              max_gap_s=30.0, separate_phases=False):
+    total_sec = b_sec + s_sec + r_sec
+    rel_t = np.asarray(rel_t, dtype=float)
+    bpm = np.asarray(bpm, dtype=float)
 
-# ==========================================
-# 新版：三部影片完整實驗分析
-# ==========================================
+    in_seg = (rel_t >= 0) & (rel_t <= total_sec)
+    n_outliers = int((in_seg & ((bpm < 25) | (bpm > 240))).sum())
 
-PHASES = [
-    ("baseline", 0, 180),
-    ("video1", 180, 360),
-    ("recovery1", 360, 540),
-    ("video2", 540, 720),
-    ("recovery2", 720, 900),
-    ("video3", 900, 1080),
-    ("recovery3", 1080, 1260)
-]
+    valid = (rel_t >= -5) & (rel_t <= total_sec + 5) & (bpm >= 25) & (bpm <= 240)
+    t = rel_t[valid]
+    y = bpm[valid]
 
+    grid, y1 = resample_1hz_masked(t, y, 0, total_sec, max_gap_s=max_gap_s)
 
-def analyze_session(df, video_order=None, phase_times=None):
+    if separate_phases:
+        # Do not interpolate across non-contiguous original phases.
+        y1[:] = np.nan
+        for lo, hi in [(0, b_sec), (b_sec, b_sec+s_sec), (b_sec+s_sec, total_sec)]:
+            mask = (t >= lo) & (t < hi)
+            g, vals = resample_1hz_masked(t[mask], y[mask], lo, hi-1, max_gap_s=max_gap_s)
+            y1[(grid >= lo) & (grid < hi)] = vals
 
-    d = (
-        df[["time_s", "heart_rate_bpm"]]
-        .apply(pd.to_numeric, errors="coerce")
-        .dropna()
-        .sort_values("time_s")
-        .reset_index(drop=True)
-    )
-
-    if d.time_s.duplicated().any():
-        raise ValueError("時間重複")
-
-    if not np.isfinite(d.to_numpy()).all():
-        raise ValueError("資料包含無效數值")
-
-    if not d.heart_rate_bpm.between(25, 240).all():
-        raise ValueError("請確認原始心率資料")
-
-    if video_order is None:
-        video_order = ["影片1", "影片2", "影片3"]
-
-    if len(video_order) != 3:
-        raise ValueError("必須包含三部影片")
-
-    if phase_times is None:
-        phase_times = {
-            name: (start, end)
-            for name, start, end in PHASES
+    def stage_stats(lo, hi):
+        raw_m = (t >= lo) & (t < hi)
+        vals = y1[(grid >= lo) & (grid < hi)]
+        ok = vals[~np.isnan(vals)]
+        cov = float(len(ok) / max(1, hi - lo))
+        t_s = t[raw_m]
+        diffs = np.diff(t_s) if len(t_s) >= 2 else np.array([])
+        return {
+            'n_raw': int(raw_m.sum()),
+            'coverage': cov,
+            'mean': float(np.mean(ok)) if len(ok) > 0 else None,
+            'sd': float(np.std(ok, ddof=1)) if len(ok) >= 2 else (0.0 if len(ok) == 1 else None),
+            'peak': float(np.max(ok)) if len(ok) > 0 else None,
+            'min': float(np.min(ok)) if len(ok) > 0 else None,
+            'med_dt': float(np.median(diffs)) if len(diffs) > 0 else None,
+            'max_gap': float(np.max(diffs)) if len(diffs) > 0 else None,
         }
 
-    phase_data = {}
-    previous_end = None
+    b_stat = stage_stats(0, b_sec)
+    s_stat = stage_stats(b_sec, b_sec + s_sec)
+    r_stat = stage_stats(b_sec + s_sec, total_sec)
 
-    # 切割七個實驗階段
+    if b_stat['mean'] is None or s_stat['mean'] is None:
+        raise ValueError('Baseline 或 Stimulus 區段有效資料不足（請確認 CSV 時間範圍是否與該影片對齊，且手錶有開啟體能訓練記錄）。')
 
-    for name, _, _ in PHASES:
+    base_mean = b_stat['mean']
+    base_sd = b_stat['sd'] if b_stat['sd'] is not None else 0.0
 
-        start, end = phase_times[name]
+    # 修正恢復時間計算：基準或恢復期涵蓋率不足直接判為 insufficient；開頭 15 秒平均已在基準容許值內則判為 at_baseline（0 秒）
+    tol = 5.0
+    rec_time = None
+    rec_status = 'not_reached'
+    rec_rebound_bpm = None
+    if b_stat['coverage'] < 0.5 or r_stat['coverage'] < 0.5:
+        rec_status = 'insufficient'
+    else:
+        r_y = y1[b_sec + s_sec:total_sec + 1]
+        early_ok = r_y[:60][~np.isnan(r_y[:60])]
+        late_ok = r_y[-60:][~np.isnan(r_y[-60:])]
+        if len(early_ok) >= 15 and len(late_ok) >= 15:
+            rec_rebound_bpm = round(float(np.mean(late_ok) - np.mean(early_ok)), 1)
 
-        if end <= start:
-            raise ValueError(f"{name}：時間設定錯誤")
+        within = np.isfinite(r_y) & (np.abs(r_y - base_mean) <= tol)
+        for idx in range(len(within) - 30):
+            if within[idx:idx+31].all():
+                rec_time = float(idx)
+                rec_status = 'at_baseline' if idx == 0 else 'recovered'
+                break
 
-        if previous_end is not None and start < previous_end:
-            raise ValueError("實驗階段時間重疊")
+    t_all = t[(t >= 0) & (t <= total_sec)]
+    all_diffs = np.diff(t_all) if len(t_all) >= 2 else np.array([])
+    min_dt = float(np.min(all_diffs)) if len(all_diffs) > 0 else None
+    med_dt = float(np.median(all_diffs)) if len(all_diffs) > 0 else None
+    max_dt = float(np.max(all_diffs)) if len(all_diffs) > 0 else None
 
-        p = d[
-            (d.time_s >= start) &
-            (d.time_s < end)
-        ].copy()
+    min_cov = min(b_stat['coverage'], s_stat['coverage'], r_stat['coverage'])
+    if min_cov >= 0.8 and (max_dt is None or max_dt <= 30) and n_outliers == 0:
+        qc_level, qc_label = 'good', '良好'
+    elif min_cov >= 0.5 and (max_dt is None or max_dt <= 60):
+        qc_level, qc_label = 'warn', '尚可（間隔偏長）'
+    else:
+        qc_level, qc_label = 'bad', '不足（有斷訊）'
 
-        expected = (end - start) / 5
+    ev_out = []
+    ev_skipped = []
+    for item in (events_in or []):
+        if isinstance(item, dict):
+            raw_s = float(item['rel_s'])
+            lbl = str(item.get('label', '')).strip()
+        else:
+            raw_s = float(item)
+            lbl = ''
+        ev_val = raw_s + float(offset_s)
+        if 30 <= ev_val <= s_sec - 30:
+            ev_abs = b_sec + ev_val
+            pre_v = y1[(grid >= ev_abs - 30) & (grid < ev_abs)]
+            post_v = y1[(grid >= ev_abs) & (grid < ev_abs + 30)]
+            pre_v = pre_v[~np.isnan(pre_v)]
+            post_v = post_v[~np.isnan(post_v)]
+            if len(pre_v) >= 5 and len(post_v) >= 5:
+                ev_out.append({
+                    'event_s': round(ev_val, 1),
+                    'label': lbl,
+                    'pre_mean': round(float(np.mean(pre_v)), 1),
+                    'post_mean': round(float(np.mean(post_v)), 1),
+                    'diff': round(float(np.mean(post_v) - np.mean(pre_v)), 1),
+                })
+            else:
+                ev_skipped.append({'event_s': round(ev_val, 1), 'label': lbl, 'why': '該處資料斷訊'})
+        else:
+            ev_skipped.append({'event_s': round(ev_val, 1), 'label': lbl, 'why': '距頭尾不足 30 秒'})
 
-        if len(p) < 2 or len(p) / expected < 0.8:
-            raise ValueError(f"{name}：資料不足")
+    step_idx = np.arange(0, len(grid), 3)
+    curve_grid = [
+        {'t': int(grid[i]), 'bpm': None if np.isnan(y1[i]) else round(float(y1[i]), 1)}
+        for i in step_idx
+    ]
+    raw_pts = [
+        {'t': round(float(t[i]), 1), 'bpm': round(float(y[i]), 1)}
+        for i in range(len(t)) if 0 <= t[i] <= total_sec
+    ]
 
-        if p.time_s.diff().max() > 10:
-            raise ValueError(f"{name}：時間缺口過大")
-
-        if p.time_s.iloc[0] - start > 10:
-            raise ValueError(f"{name}：缺少開頭資料")
-
-        if end - p.time_s.iloc[-1] > 10:
-            raise ValueError(f"{name}：缺少結尾資料")
-
-        p["phase"] = name
-        phase_data[name] = p
-        previous_end = end
-
-    initial_base = phase_data["baseline"]
-
-    common_ref = float(
-        initial_base.heart_rate_bpm.mean()
-    )
-
-    results = []
-
-    # 分析三部影片
-
-    for i in range(1, 4):
-
-        stim_name = f"video{i}"
-        rec_name = f"recovery{i}"
-
-        stim = phase_data[stim_name]
-        rec = phase_data[rec_name]
-
-        local_name = (
-            "baseline"
-            if i == 1
-            else f"recovery{i-1}"
-        )
-
-        local_base = phase_data[local_name]
-
-        local_ref = float(
-            local_base.heart_rate_bpm.mean()
-        )
-
-        stim_start, stim_end = phase_times[stim_name]
-        rec_start, rec_end = phase_times[rec_name]
-
-        # 重用原本的 analyze 函式
-        # 將各階段時間轉換成單場分析格式
-
-        def run_analysis(base, base_name):
-
-            base_start, base_end = phase_times[base_name]
-
-            b = base_end - base_start
-            s = stim_end - stim_start
-            r = rec_end - rec_start
-
-            bdata = base.copy()
-            sdata = stim.copy()
-            rdata = rec.copy()
-
-            bdata["time_s"] -= base_start
-
-            sdata["time_s"] = (
-                sdata["time_s"] - stim_start + b
-            )
-
-            rdata["time_s"] = (
-                rdata["time_s"] - rec_start + b + s
-            )
-
-            combined = pd.concat(
-                [bdata, sdata, rdata],
-                ignore_index=True
-            )
-
-            metrics, _ = analyze(combined, b, s, r)
-
-            return metrics
-
-        # 使用共同 Baseline
-
-        metrics = run_analysis(
-            initial_base, "baseline"
-        )
-
-        # 使用上一段 Recovery 作為局部 Baseline
-
-        local_metrics = run_analysis(
-            local_base, local_name
-        )
-
-        metrics["local_baseline"] = local_ref
-
-        metrics["local_mean_delta"] = (
-            local_metrics["mean_delta"]
-        )
-
-        metrics["local_peak_delta"] = (
-            local_metrics["peak_delta"]
-        )
-
-        metrics["local_auc"] = (
-            local_metrics["auc"]
-        )
-
-        metrics["local_recovery_time"] = (
-            local_metrics["recovery_time"]
-        )
-
-        metrics["baseline_shift"] = (
-            local_ref - common_ref
-        )
-
-        # 轉換為方便 JSON 儲存的數值
-
-        metrics = {
-            k: float(v) if v is not None else None
-            for k, v in metrics.items()
-        }
-
-        results.append({
-            "video_number": i,
-            "video_name": video_order[i - 1],
-            "stimulus_start": stim_start,
-            "stimulus_end": stim_end,
-            "recovery_start": rec_start,
-            "recovery_end": rec_end,
-            "metrics": metrics
-        })
-
-    # 完整心率資料，每個階段只保留一次
-
-    full_curve = pd.concat(
-        list(phase_data.values()),
-        ignore_index=True
-    ).sort_values("time_s")
-
-    full_curve["delta"] = (
-        full_curve.heart_rate_bpm - common_ref
-    )
-
-    expected = sum(
-        end - start
-        for start, end in phase_times.values()
-    ) / 5
-
-    summary = {
-        "initial_baseline": common_ref,
-
-        "total_duration": float(
-            phase_times["recovery3"][1]
-            - phase_times["baseline"][0]
-        ),
-
-        "coverage": min(
-            100,
-            100 * len(full_curve) / expected
-        ),
-
-        "phase_times": phase_times,
-
-        "videos": results
+    metrics = {
+        'base_mean': round(base_mean, 2),
+        'base_sd': round(base_sd, 2),
+        'stim_mean': round(s_stat['mean'], 2),
+        'stim_sd': round(s_stat['sd'] or 0.0, 2),
+        'stim_peak': round(s_stat['peak'], 2),
+        'stim_min': round(s_stat['min'], 2),
+        'mean_delta': round(s_stat['mean'] - base_mean, 2),
+        'peak_delta': round(s_stat['peak'] - base_mean, 2),
+        'rec_mean': round(r_stat['mean'], 2) if r_stat['mean'] is not None else None,
+        'rec_rebound_bpm': rec_rebound_bpm,
+        'recovery_time': rec_time,
+        'rec_status': rec_status,
+        'recovery_tol': round(tol, 2),
+        'n_raw': int(len(t_all)),
+        'n_outliers': n_outliers,
+        'min_dt': round(min_dt, 1) if min_dt is not None else None,
+        'med_dt': round(med_dt, 1) if med_dt is not None else None,
+        'max_dt': round(max_dt, 1) if max_dt is not None else None,
+        'cov_b': round(b_stat['coverage'] * 100, 1),
+        'cov_s': round(s_stat['coverage'] * 100, 1),
+        'cov_r': round(r_stat['coverage'] * 100, 1),
+        'qc_level': qc_level,
+        'qc_label': qc_label,
     }
+    def area(v):
+        a, z = v[:-1], v[1:]
+        ok = np.isfinite(a) & np.isfinite(z)
+        a, z = a[ok], z[ok]
+        if not len(a): return None, None, 0
+        den = np.abs(a) + np.abs(z)
+        cross = np.divide(a*a+z*z, 2*den, out=np.zeros_like(den), where=den>0)
+        return float(np.sum((a+z)/2)), float(np.sum(np.where(a*z>=0, den/2, cross))), int(len(a))
+    sv = y1[b_sec:b_sec+s_sec] - base_mean
+    rv = y1[b_sec+s_sec:total_sec] - base_mean
+    auc, absolute_auc, span = area(sv)
+    recovery_auc, _, _ = area(rv)
+    slopes = np.diff(sv); slopes = slopes[np.isfinite(slopes)]
+    metrics.update(min_delta=float(np.nanmin(sv)), absolute_mean=float(np.nanmean(np.abs(sv))),
+        percent_change=float(100*np.nanmean(sv)/base_mean), sd_recovery=r_stat['sd'],
+        auc=auc, absolute_auc=absolute_auc, normalized_auc=auc/span if span else None,
+        auc_observed_seconds=span, max_slope=float(max(slopes)) if len(slopes) else None,
+        min_slope=float(min(slopes)) if len(slopes) else None, peak_time=int(np.nanargmax(sv)),
+        recovery_auc=recovery_auc, recovery_delta=float(np.nanmean(rv)) if np.isfinite(rv).any() else None)
+    return metrics, ev_out, ev_skipped, curve_grid, raw_pts
 
-    return summary, full_curve
+
