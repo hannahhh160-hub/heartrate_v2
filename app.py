@@ -19,14 +19,14 @@ st.set_page_config(page_title='HeartSense', layout='wide')
 TPE = timezone(timedelta(hours=8))  # 台灣時間 UTC+8（無夏令時間，免額外套件）
 
 BASELINE_SEC = 180   # 3 分鐘靜坐基準
-STIMULUS_SEC = 300   # 5 分鐘影片觀看
+STIMULUS_SEC = 180   # 3 分鐘影片觀看
 RECOVERY_SEC = 180   # 3 分鐘靜坐恢復
-TOTAL_SEC = BASELINE_SEC + STIMULUS_SEC + RECOVERY_SEC  # 單段 660 秒（11 分鐘）
+TOTAL_SEC = BASELINE_SEC + STIMULUS_SEC + RECOVERY_SEC  # 單段分析 540 秒（9 分鐘）
 
 # events 格式：
 #   - 填 {'at': '分:秒', 'label': '簡短標籤'}：at 為 YouTube 原始進度條時間，程式會自動扣除 start_s 換算
 #   - 若填純數字（如 49 或 {'at': 49, 'label': '...'}）：視為影片開播後的相對秒數
-#   - 僅落在相對 30～270 秒內的事件可進行前後 30 秒平均分析
+#   - 僅落在相對 30～150 秒內的事件可進行前後 30 秒平均分析
 VIDEO_SOURCES = {
     '放鬆影片': {
         'url': 'https://www.youtube.com/watch?v=-n8rVRu8V2U',
@@ -55,6 +55,13 @@ VIDEO_SOURCES = {
 VIDEO_CONDITIONS = list(VIDEO_SOURCES.keys())  # ['放鬆影片', '搞笑影片', '恐怖影片']
 SLOT_LABELS = ['影片 A', '影片 B', '影片 C']
 EMOTION_LABELS = ['愉悅', '喚醒', '緊張', '興奮', '放鬆']
+QUESTION_LABELS = {
+    '愉悅': '你感到多愉快？（1 非常不愉快，7 非常愉快）',
+    '喚醒': '你的精神或情緒有多活躍？（1 非常平靜，7 非常激動）',
+    '緊張': '你感到多緊張？（1 完全沒有，7 非常強烈）',
+    '興奮': '你感到多興奮？（1 完全沒有，7 非常強烈）',
+    '放鬆': '你感到多放鬆？（1 完全沒有，7 非常強烈）',
+}
 
 RESEARCHER_PWD = '0000'  # 研究員後台密碼（可自行修改）
 
@@ -207,182 +214,7 @@ def parse_hr_csv(uploaded_file):
         raise ValueError(f'無法辨識時間欄位（目前欄位：{list(df.columns)}）。請提供含 Timestamp 或 time_s 的 CSV。')
 
 
-def resample_1hz_masked(t, y, t_start=0, t_end=TOTAL_SEC, max_gap_s=30.0):
-    grid = np.arange(t_start, t_end + 1, 1.0, dtype=float)
-    if len(t) == 0:
-        return grid, np.full_like(grid, np.nan)
-    if len(t) == 1:
-        res = np.full_like(grid, np.nan)
-        res[np.abs(grid - t[0]) <= max_gap_s / 2] = y[0]
-        return grid, res
-
-    interp = np.interp(grid, t, y)
-    edge_margin = 10.0
-    interp[(grid < t[0] - edge_margin) | (grid > t[-1] + edge_margin)] = np.nan
-
-    for i, gap in enumerate(np.diff(t)):
-        if gap > max_gap_s:
-            interp[(grid > t[i]) & (grid < t[i + 1])] = np.nan
-    return grid, interp
-
-
-def analyze_irregular_segment(rel_t, bpm, events_in=None, offset_s=0.0,
-                              b_sec=BASELINE_SEC, s_sec=STIMULUS_SEC, r_sec=RECOVERY_SEC,
-                              max_gap_s=30.0):
-    total_sec = b_sec + s_sec + r_sec
-    rel_t = np.asarray(rel_t, dtype=float)
-    bpm = np.asarray(bpm, dtype=float)
-
-    in_seg = (rel_t >= 0) & (rel_t <= total_sec)
-    n_outliers = int((in_seg & ((bpm < 25) | (bpm > 240))).sum())
-
-    valid = (rel_t >= -5) & (rel_t <= total_sec + 5) & (bpm >= 25) & (bpm <= 240)
-    t = rel_t[valid]
-    y = bpm[valid]
-
-    grid, y1 = resample_1hz_masked(t, y, 0, total_sec, max_gap_s=max_gap_s)
-
-    def stage_stats(lo, hi):
-        raw_m = (t >= lo) & (t < hi)
-        vals = y1[(grid >= lo) & (grid < hi)]
-        ok = vals[~np.isnan(vals)]
-        cov = float(len(ok) / max(1, hi - lo))
-        t_s = t[raw_m]
-        diffs = np.diff(t_s) if len(t_s) >= 2 else np.array([])
-        return {
-            'n_raw': int(raw_m.sum()),
-            'coverage': cov,
-            'mean': float(np.mean(ok)) if len(ok) > 0 else None,
-            'sd': float(np.std(ok, ddof=1)) if len(ok) >= 2 else (0.0 if len(ok) == 1 else None),
-            'peak': float(np.max(ok)) if len(ok) > 0 else None,
-            'min': float(np.min(ok)) if len(ok) > 0 else None,
-            'med_dt': float(np.median(diffs)) if len(diffs) > 0 else None,
-            'max_gap': float(np.max(diffs)) if len(diffs) > 0 else None,
-        }
-
-    b_stat = stage_stats(0, b_sec)
-    s_stat = stage_stats(b_sec, b_sec + s_sec)
-    r_stat = stage_stats(b_sec + s_sec, total_sec)
-
-    if b_stat['mean'] is None or s_stat['mean'] is None:
-        raise ValueError('Baseline 或 Stimulus 區段有效資料不足（請確認 CSV 時間範圍是否與該影片對齊，且手錶有開啟體能訓練記錄）。')
-
-    base_mean = b_stat['mean']
-    base_sd = b_stat['sd'] if b_stat['sd'] is not None else 0.0
-
-    # 修正恢復時間計算：基準或恢復期涵蓋率不足直接判為 insufficient；開頭 15 秒平均已在基準容許值內則判為 at_baseline（0 秒）
-    tol = max(2.0, 0.25 * base_sd)
-    rec_time = None
-    rec_status = 'not_reached'
-    rec_rebound_bpm = None
-    if b_stat['coverage'] < 0.5 or r_stat['coverage'] < 0.5:
-        rec_status = 'insufficient'
-    else:
-        r_y = y1[b_sec + s_sec:total_sec + 1]
-        early_ok = r_y[:60][~np.isnan(r_y[:60])]
-        late_ok = r_y[-60:][~np.isnan(r_y[-60:])]
-        if len(early_ok) >= 15 and len(late_ok) >= 15:
-            rec_rebound_bpm = round(float(np.mean(late_ok) - np.mean(early_ok)), 1)
-
-        first_15 = r_y[:15][~np.isnan(r_y[:15])]
-        if len(first_15) >= 5 and float(np.mean(first_15)) <= (base_mean + tol):
-            rec_time = 0.0
-            rec_status = 'at_baseline'
-        else:
-            r_smooth = pd.Series(r_y).rolling(window=15, min_periods=5).mean().to_numpy()
-            within = r_smooth <= (base_mean + tol)
-            consec = 0
-            for idx, ok in enumerate(within):
-                if ok:
-                    consec += 1
-                    if consec >= 10:
-                        start_idx = max(0, idx - 9)
-                        rec_time = float(start_idx)
-                        rec_status = 'at_baseline' if start_idx <= 4 else 'recovered'
-                        break
-                else:
-                    consec = 0
-
-    t_all = t[(t >= 0) & (t <= total_sec)]
-    all_diffs = np.diff(t_all) if len(t_all) >= 2 else np.array([])
-    min_dt = float(np.min(all_diffs)) if len(all_diffs) > 0 else None
-    med_dt = float(np.median(all_diffs)) if len(all_diffs) > 0 else None
-    max_dt = float(np.max(all_diffs)) if len(all_diffs) > 0 else None
-
-    min_cov = min(b_stat['coverage'], s_stat['coverage'], r_stat['coverage'])
-    if min_cov >= 0.8 and (max_dt is None or max_dt <= 30) and n_outliers == 0:
-        qc_level, qc_label = 'good', '良好'
-    elif min_cov >= 0.5 and (max_dt is None or max_dt <= 60):
-        qc_level, qc_label = 'warn', '尚可（間隔偏長）'
-    else:
-        qc_level, qc_label = 'bad', '不足（有斷訊）'
-
-    ev_out = []
-    ev_skipped = []
-    for item in (events_in or []):
-        if isinstance(item, dict):
-            raw_s = float(item['rel_s'])
-            lbl = str(item.get('label', '')).strip()
-        else:
-            raw_s = float(item)
-            lbl = ''
-        ev_val = raw_s + float(offset_s)
-        if 30 <= ev_val <= s_sec - 30:
-            ev_abs = b_sec + ev_val
-            pre_v = y1[(grid >= ev_abs - 30) & (grid < ev_abs)]
-            post_v = y1[(grid >= ev_abs) & (grid <= ev_abs + 30)]
-            pre_v = pre_v[~np.isnan(pre_v)]
-            post_v = post_v[~np.isnan(post_v)]
-            if len(pre_v) >= 5 and len(post_v) >= 5:
-                ev_out.append({
-                    'event_s': round(ev_val, 1),
-                    'label': lbl,
-                    'pre_mean': round(float(np.mean(pre_v)), 1),
-                    'post_mean': round(float(np.mean(post_v)), 1),
-                    'diff': round(float(np.mean(post_v) - np.mean(pre_v)), 1),
-                })
-            else:
-                ev_skipped.append({'event_s': round(ev_val, 1), 'label': lbl, 'why': '該處資料斷訊'})
-        else:
-            ev_skipped.append({'event_s': round(ev_val, 1), 'label': lbl, 'why': '距頭尾不足 30 秒'})
-
-    step_idx = np.arange(0, len(grid), 3)
-    curve_grid = [
-        {'t': int(grid[i]), 'bpm': None if np.isnan(y1[i]) else round(float(y1[i]), 1)}
-        for i in step_idx
-    ]
-    raw_pts = [
-        {'t': round(float(t[i]), 1), 'bpm': round(float(y[i]), 1)}
-        for i in range(len(t)) if 0 <= t[i] <= total_sec
-    ]
-
-    metrics = {
-        'base_mean': round(base_mean, 2),
-        'base_sd': round(base_sd, 2),
-        'stim_mean': round(s_stat['mean'], 2),
-        'stim_sd': round(s_stat['sd'] or 0.0, 2),
-        'stim_peak': round(s_stat['peak'], 2),
-        'stim_min': round(s_stat['min'], 2),
-        'mean_delta': round(s_stat['mean'] - base_mean, 2),
-        'peak_delta': round(s_stat['peak'] - base_mean, 2),
-        'rec_mean': round(r_stat['mean'], 2) if r_stat['mean'] is not None else None,
-        'rec_rebound_bpm': rec_rebound_bpm,
-        'recovery_time': rec_time,
-        'rec_status': rec_status,
-        'recovery_tol': round(tol, 2),
-        'n_raw': int(len(t_all)),
-        'n_outliers': n_outliers,
-        'min_dt': round(min_dt, 1) if min_dt is not None else None,
-        'med_dt': round(med_dt, 1) if med_dt is not None else None,
-        'max_dt': round(max_dt, 1) if max_dt is not None else None,
-        'cov_b': round(b_stat['coverage'] * 100, 1),
-        'cov_s': round(s_stat['coverage'] * 100, 1),
-        'cov_r': round(r_stat['coverage'] * 100, 1),
-        'qc_level': qc_level,
-        'qc_label': qc_label,
-    }
-    return metrics, ev_out, ev_skipped, curve_grid, raw_pts
-
+from analysis import analyze_irregular_segment, resample_1hz_masked
 
 # ==========================================
 # 4. Olive Young 風格視覺報告生成器（含個人總結與覺察建議）
@@ -419,7 +251,7 @@ def pill_style_for_recovery(m):
     if st_code == 'insufficient' or m.get('qc_level') == 'bad':
         return ('#F3F4F6', '#6B7280', '資料不足（難以判定）')
     if st_code == 'at_baseline' or (rt is not None and rt == 0):
-        return ('#E8F8DC', '#2D6A1F', '結束時已低於基準')
+        return ('#E8F8DC', '#2D6A1F', '恢復起點已達標')
     if rt is None:
         return ('#EE3E68', '#FFFFFF', '180s 內未達標')
     if rt <= 45:
@@ -499,12 +331,12 @@ def build_summary_and_tips(ordered):
     elif slow_conds:
         tips.append(('⏱️', '拉長高張力後的緩衝時間', f"{'、'.join(slow_conds)}在 3 分鐘內尚未完全回到基準，高壓或緊張情境結束後建議至少留 5 分鐘離開螢幕、做簡單伸展。"))
     else:
-        tips.append(('✅', '恢復節奏整體平穩', '資料完整的片段在恢復期多落在基準容許範圍內（或低於基準），維持規律作息與適度休息有助於保持調節彈性。'))
+        tips.append(('✅', '恢復節奏整體平穩', '資料完整的片段在恢復期多落在基準容許範圍內，維持規律作息與適度休息有助於保持調節彈性。'))
 
     if relax_item and relax_item['post']['放鬆'] > relax_item['pre']['放鬆']:
         tips.append(('🌿', '保留有效的放鬆習慣', f"放鬆影片後主觀放鬆提升（{relax_item['pre']['放鬆']} → {relax_item['post']['放鬆']}）、緊張下降（{relax_item['pre']['緊張']} → {relax_item['post']['緊張']}），讀書或睡前也可用柔和音樂搭配慢呼吸收尾。"))
     elif funny_item and funny_item['post']['愉悅'] >= 6:
-        tips.append(('😄', '善用短片切換情緒', f"搞笑影片讓愉悅度達 {funny_item['post']['愉悅']}/9，適合當作長時間讀書或工作之間的 5 分鐘轉換工具。"))
+        tips.append(('😄', '善用短片切換情緒', f"搞笑影片讓愉悅度達 {funny_item['post']['愉悅']}/7，適合當作長時間讀書或工作之間的 5 分鐘轉換工具。"))
     else:
         tips.append(('🕒', '留意作息與測試時段', '深夜受測或身體疲勞時，基礎心率與清醒度容易下滑；建議下次於白天精神較穩定的時段再測一次，對照差異。'))
 
@@ -513,7 +345,7 @@ def build_summary_and_tips(ordered):
 
     questions = [
         '觀看最緊繃或波動最大的影片時，你有沒有不自覺屏住呼吸、聳肩或身體僵住？',
-        '每段開始前的 3 分鐘基準期，腦中是否還在回想剛才的事、或剛滑完手機？',
+        '實驗開始前的 3 分鐘基準期，腦中是否還在回想剛才的事、或剛滑完手機？',
         '若換在白天精神充足時重測一次，放鬆感與心跳曲線會不會有明顯不同？',
     ]
     return ' '.join(parts), tips, questions
@@ -598,9 +430,9 @@ def build_hr_svg(curve_grid, raw_pts, base_mean, events,
       <rect x="{bx:.1f}" y="{PT}" width="{w_b:.1f}" height="{ch}" fill="#F3F4F6" opacity="0.9"/>
       <rect x="{sx_end:.1f}" y="{PT}" width="{w_s:.1f}" height="{ch}" fill="#FEF3C7" opacity="0.62"/>
       <rect x="{rx_end:.1f}" y="{PT}" width="{w_r:.1f}" height="{ch}" fill="#DCFCE7" opacity="0.62"/>
-      <text x="{bx + w_b/2:.1f}" y="{PT-6}" text-anchor="middle" font-size="10" font-weight="700" fill="#6B7280">Baseline 3m</text>
-      <text x="{sx_end + w_s/2:.1f}" y="{PT-6}" text-anchor="middle" font-size="10" font-weight="700" fill="#B45309">Stimulus 5m</text>
-      <text x="{rx_end + w_r/2:.1f}" y="{PT-6}" text-anchor="middle" font-size="10" font-weight="700" fill="#15803D">Recovery 3m</text>
+      <text x="{bx + w_b/2:.1f}" y="{PT-6}" text-anchor="middle" font-size="10" font-weight="700" fill="#6B7280">Baseline {b_sec//60}m</text>
+      <text x="{sx_end + w_s/2:.1f}" y="{PT-6}" text-anchor="middle" font-size="10" font-weight="700" fill="#B45309">Stimulus {s_sec//60}m</text>
+      <text x="{rx_end + w_r/2:.1f}" y="{PT-6}" text-anchor="middle" font-size="10" font-weight="700" fill="#15803D">Recovery {r_sec//60}m</text>
       {''.join(grid_svg)}
       <rect x="{PL}" y="{PT}" width="{cw}" height="{ch}" fill="none" stroke="#84E02B" stroke-width="1.4"/>
       {''.join(ev_svg)}
@@ -616,13 +448,14 @@ def build_quadrant_svg(results):
     PL, PR, PT, PB = 42, 22, 22, 38
     cw, ch = W - PL - PR, H - PT - PB
 
+    scale = 7 if all(r.get("scale_max") == 7 for r in results) else 9
     def sx(val):
-        return PL + ((val - 1) / 8.0) * cw
+        return PL + ((val - 1) / (scale-1)) * cw
 
     def sy(ar):
-        return PT + (1.0 - (ar - 1) / 8.0) * ch
+        return PT + (1.0 - (ar - 1) / (scale-1)) * ch
 
-    mid_x, mid_y = sx(5), sy(5)
+    mid_x, mid_y = sx((scale+1)/2), sy((scale+1)/2)
     meta = {
         '放鬆影片': ('#22C55E', '放'),
         '搞笑影片': ('#F59E0B', '笑'),
@@ -650,8 +483,8 @@ def build_quadrant_svg(results):
       <text x="{PL+cw-8}" y="{PT+15}" text-anchor="end" font-size="10" fill="#9CA3AF">高喚醒 · 愉快</text>
       <text x="{PL+8}" y="{PT+ch-8}" font-size="10" fill="#9CA3AF">低喚醒 · 不愉快</text>
       <text x="{PL+cw-8}" y="{PT+ch-8}" text-anchor="end" font-size="10" fill="#9CA3AF">低喚醒 · 愉快</text>
-      <text x="{PL+cw/2:.1f}" y="{H-10}" text-anchor="middle" font-size="11" fill="#4B5563" font-weight="600">愉悅度（1 不愉快 → 9 愉快）</text>
-      <text x="14" y="{PT+ch/2:.1f}" text-anchor="middle" font-size="11" fill="#4B5563" font-weight="600" transform="rotate(-90 14 {PT+ch/2:.1f})">喚醒度（1 平靜 → 9 激動）</text>
+      <text x="{PL+cw/2:.1f}" y="{H-10}" text-anchor="middle" font-size="11" fill="#4B5563" font-weight="600">愉悅度（1 不愉快 → {scale} 愉快）</text>
+      <text x="14" y="{PT+ch/2:.1f}" text-anchor="middle" font-size="11" fill="#4B5563" font-weight="600" transform="rotate(-90 14 {PT+ch/2:.1f})">喚醒度（1 平靜 → {scale} 激動）</text>
       {''.join(markers)}
     </svg>'''
 
@@ -788,7 +621,7 @@ def build_olive_young_report(pid, created_at, results):
             <div><strong>{html.escape(r['condition'])}</strong> <span class="slot-tag">基準起算 {html.escape(r.get('start_label', ''))}</span></div>
             <span class="qc-badge" style="background:{qc_bg};color:{qc_col};">品管：{html.escape(m['qc_label'])}</span>
           </div>
-          {build_hr_svg(r['curve_grid'], r['raw_pts'], m['base_mean'], r.get('events', []))}
+          {build_hr_svg(r['curve_grid'], r['raw_pts'], m['base_mean'], r.get('events', []), r.get('timing', {}).get('baseline', 180), r.get('timing', {}).get('stimulus', 300), r.get('timing', {}).get('recovery', 180))}
           <div class="qc-meta">
             實際筆數 {m['n_raw']} 筆｜採樣間隔 {dt_desc}｜涵蓋率 B {m['cov_b']}% / S {m['cov_s']}% / R {m['cov_r']}%｜異常值 {m['n_outliers']} 筆{off_note}
           </div>
@@ -796,6 +629,10 @@ def build_olive_young_report(pid, created_at, results):
           {manual_text}
         </div>''')
 
+    extra_rows = ''
+    for key, label in [('auc','AUC (BPM·s)'), ('absolute_auc','Absolute AUC (BPM·s)'), ('normalized_auc','Normalized AUC (BPM)'), ('max_slope','Max Slope (BPM/s)'), ('min_slope','Min Slope (BPM/s)'), ('peak_time','Peak Time (s)'), ('sd_recovery','Recovery SD (BPM)')]:
+        if any(key in r['metrics'] for r in ordered):
+            extra_rows += metric_rows(label, lambda r: ('#F3F4F6','#374151', f"{r['metrics'][key]:.2f}" if r['metrics'].get(key) is not None else '無資料'))
     quad_svg = build_quadrant_svg(ordered)
 
     return f'''<!DOCTYPE html>
@@ -893,7 +730,7 @@ def build_olive_young_report(pid, created_at, results):
   <div class="sheet">
     <div class="banner">
       <div class="banner-logo">HEARTSENSE</div>
-      <div class="banner-sub">個人心率與情緒覺察報告（180s / 300s / 180s）</div>
+      <div class="banner-sub">個人心率與情緒覺察報告</div>
     </div>
     <div class="content">
       <div class="id-row">
@@ -942,6 +779,7 @@ def build_olive_young_report(pid, created_at, results):
       {mean_rows}
       {peak_rows}
       {rec_rows}
+       {extra_rows}
 
       <div class="page-break"></div>
 
@@ -967,7 +805,7 @@ def build_olive_young_report(pid, created_at, results):
       </div>
 
       <div class="cat-block">
-        <div class="cat-title">主觀感受評分（括號內為觀看後 − 觀看前）</div>
+        <div class="cat-title">主觀感受評分（括號內為觀看感受 − 前測感受）</div>
         {''.join(subj_cards)}
       </div>
 
@@ -980,7 +818,7 @@ def build_olive_young_report(pid, created_at, results):
 
       <div class="disclaimer">
         <strong>解讀提醒與方法說明：</strong>
-        心率受姿勢、呼吸、屏息、咖啡因、睡眠、測試時段與環境聲光等影響，<strong>無法單獨判定情緒</strong>；本報告僅供個人探索與專題分析參考，非醫療診斷。由於智慧手錶採樣間隔並不固定，系統先依台灣時間（UTC+8）轉為 1 Hz 線性內插網格（斷訊超過 30 秒保留空白不內插）後再計算各階段平均與恢復時間；若基準期或恢復期涵蓋率低於 50%，則該段標示「資料不足」並不納入摘要平均。
+        若採用新版連續流程，前測為全場共用，後測為事後回顧；影片 B、C 的基準期為前一部影片的恢復期，可能受前一刺激影響。心率受姿勢、呼吸、屏息、咖啡因、睡眠、測試時段與環境聲光等影響，<strong>無法單獨判定情緒</strong>；本報告僅供個人探索與專題分析參考，非醫療診斷。由於智慧手錶採樣間隔並不固定，系統先依台灣時間（UTC+8）轉為 1 Hz 線性內插網格（斷訊超過 30 秒保留空白不內插）後再計算各階段平均與恢復時間；若基準期或恢復期涵蓋率低於 50%，則該段標示「資料不足」並不納入摘要平均。
       </div>
     </div>
   </div>
@@ -1002,6 +840,8 @@ defaults = {
     'baseline_clocks': ['', '', ''],       # 'HH:MM:SS'
     'baseline_datetimes': ['', '', ''],    # 'YYYY-MM-DD HH:MM:SS' (台灣時間 UTC+8)
     'pre_ratings': [None, None, None],
+    'stimulus_datetimes': ['', '', ''],
+    'recovery_datetimes': ['', '', ''],
     'post_ratings': [None, None, None],
     'reasons': ['', '', ''],
     'session_nonce': 0,
@@ -1020,15 +860,25 @@ def reset_session():
 
 def advance_substage():
     cur = st.session_state['sub_stage']
+    vi = st.session_state['vid_idx']
+    stamp = now_tpe().strftime('%Y-%m-%d %H:%M:%S')
     if cur == 'baseline':
+        st.session_state['stimulus_datetimes'][vi] = stamp
         st.session_state['sub_stage'] = 'stimulus'
-        st.session_state['stage_start_epoch'] = time.time()
     elif cur == 'stimulus':
+        st.session_state['recovery_datetimes'][vi] = stamp
         st.session_state['sub_stage'] = 'recovery'
-        st.session_state['stage_start_epoch'] = time.time()
     elif cur == 'recovery':
-        st.session_state['sub_stage'] = 'post'
-        st.session_state['stage_start_epoch'] = None
+        if vi < 2:
+            vi += 1
+            st.session_state['vid_idx'] = vi
+            st.session_state['stimulus_datetimes'][vi] = stamp
+            st.session_state['sub_stage'] = 'stimulus'
+        else:
+            st.session_state['sub_stage'] = 'post'
+            st.session_state['stage_start_epoch'] = None
+            return
+    st.session_state['stage_start_epoch'] = time.time()
 
 
 # ==========================================
@@ -1059,8 +909,8 @@ with st.sidebar:
     st.header('HeartSense')
     mode = st.radio('操作模式', ['受試者實驗流程', '研究員分析與報告後台'])
     st.divider()
-    st.caption('固定實驗規格：180 / 300 / 180 秒')
-    st.caption('單次流程：依序完成 3 段盲測影片（A → B → C，總計約 33 分鐘）')
+    st.caption('固定實驗規格：180 / 180 / 180 秒')
+    st.caption('單次流程：依序完成 3 段盲測影片（A → B → C，總計約 21 分鐘）')
     st.caption(f"目前台灣時間：{now_tpe().strftime('%H:%M:%S')} (UTC+8)")
     st.divider()
     if st.button('🔄 開新受試者（重置流程）', use_container_width=True):
@@ -1075,7 +925,7 @@ if mode == '受試者實驗流程':
     st.title('HeartSense 個人情緒覺察實驗')
 
     if st.session_state['phase'] == 'setup':
-        st.info('本實驗共需依序觀看 **3 段影片（影片 A、影片 B、影片 C）**，每段流程為：靜坐休息 3 分鐘 → 觀看影片 5 分鐘 → 靜坐恢復 3 分鐘（總計約 33 分鐘）。')
+        st.info('本實驗共需依序觀看 **3 段影片（影片 A、影片 B、影片 C）**，流程為：前測 → 靜坐 3 分鐘 → 三部影片各 3 分鐘，每部後休息 3 分鐘 → 後測（總計約 21 分鐘）。')
         st.write('1. 請先確認手錶佩戴服貼，並於 Apple Watch **開啟體能訓練記錄（例如「其他」或「正念」）**，以維持較高的心率記錄頻率。')
         st.write('2. 實驗期間請保持安靜坐姿，**請勿低頭查看即時心率**。')
         pid_in = st.text_input('匿名受試者編號（例如 P001）')
@@ -1109,18 +959,18 @@ if mode == '受試者實驗流程':
         st.divider()
 
         if sub == 'pre':
-            st.subheader(f'{slot}｜實驗前：目前感受狀態')
-            st.caption('愉悅：1 不愉快、9 愉快；喚醒：1 平靜、9 激動；緊張／興奮／放鬆：1 完全沒有、7 非常強烈。')
+            st.subheader('實驗前問卷：目前感受狀態（僅填一次）')
+            st.caption('愉悅：1 不愉快、7 愉快；喚醒：1 平靜、7 激動；緊張／興奮／放鬆：1 完全沒有、7 非常強烈。')
             with st.form(f'pre_form_{vi}'):
                 pre = {
-                    k: st.slider(k, 1, 9 if k in EMOTION_LABELS[:2] else 7, 4, key=f'pre_{vi}_{k}')
+                    k: st.slider(QUESTION_LABELS[k], 1, 7, 4, key=f'pre_{vi}_{k}')
                     for k in EMOTION_LABELS
                 }
                 if st.form_submit_button(f'確認並開始 {slot}（進入 3 分鐘靜坐）', type='primary'):
-                    st.session_state['pre_ratings'][vi] = pre
+                    st.session_state['pre_ratings'] = [dict(pre) for _ in range(3)]
                     now_dt = now_tpe()
-                    st.session_state['baseline_clocks'][vi] = now_dt.strftime('%H:%M:%S')
-                    st.session_state['baseline_datetimes'][vi] = now_dt.strftime('%Y-%m-%d %H:%M:%S')
+                    st.session_state['baseline_clocks'] = [now_dt.strftime('%H:%M:%S')] * 3
+                    st.session_state['baseline_datetimes'] = [now_dt.strftime('%Y-%m-%d %H:%M:%S')] * 3
                     st.session_state['manual_events'][vi] = []
                     st.session_state['stage_start_epoch'] = time.time()
                     st.session_state['sub_stage'] = 'baseline'
@@ -1132,7 +982,7 @@ if mode == '受試者實驗流程':
             render_timer_fragment(BASELINE_SEC, st.session_state['stage_start_epoch'], vid_idx=vi)
 
         elif sub == 'stimulus':
-            st.subheader(f'{slot}｜第二階段：影片播放（5 分鐘）')
+            st.subheader(f'{slot}｜第二階段：影片播放（3 分鐘）')
             st.warning('請專注觀看影片。若瀏覽器擋住自動播放，請直接點擊畫面播放鍵。')
 
             cfg = VIDEO_SOURCES.get(real_cond, {})
@@ -1155,23 +1005,17 @@ if mode == '受試者實驗流程':
             render_timer_fragment(RECOVERY_SEC, st.session_state['stage_start_epoch'], vid_idx=vi)
 
         elif sub == 'post':
-            st.subheader(f'{slot}｜實驗後：回想剛才觀看影片時的實際感受')
-            st.caption('愉悅：1 不愉快、9 愉快；喚醒：1 平靜、9 激動；緊張／興奮／放鬆：1 完全沒有、7 非常強烈。')
-            with st.form(f'post_form_{vi}'):
-                post = {
-                    k: st.slider(k, 1, 9 if k in EMOTION_LABELS[:2] else 7, 4, key=f'post_{vi}_{k}')
-                    for k in EMOTION_LABELS
-                }
-                reason = st.text_input('哪個片段最影響你的感受？可能原因是什麼？（選填）', key=f'reason_{vi}')
-                btn_txt = f'提交並進入 {SLOT_LABELS[vi + 1]}' if vi < 2 else '提交並完成全部實驗'
-                if st.form_submit_button(btn_txt, type='primary'):
-                    st.session_state['post_ratings'][vi] = post
-                    st.session_state['reasons'][vi] = reason
-                    if vi < 2:
-                        st.session_state['vid_idx'] = vi + 1
-                        st.session_state['sub_stage'] = 'pre'
-                    else:
-                        st.session_state['phase'] = 'done'
+            st.subheader('實驗後問卷：分別回想三部影片的實際感受')
+            with st.form('final_post_form'):
+                posts, reasons = [], []
+                for j, label in enumerate(SLOT_LABELS):
+                    st.markdown(f'### {label}')
+                    posts.append({k: st.slider(QUESTION_LABELS[k], 1, 7, 4, key=f'final_{j}_{k}') for k in EMOTION_LABELS})
+                    reasons.append(st.text_input('哪個片段最影響你的感受？（選填）', key=f'final_reason_{j}'))
+                if st.form_submit_button('提交並完成全部實驗', type='primary'):
+                    st.session_state['post_ratings'] = posts
+                    st.session_state['reasons'] = reasons
+                    st.session_state['phase'] = 'done'
                     st.rerun()
 
         if sub in ('baseline', 'stimulus', 'recovery'):
@@ -1194,6 +1038,8 @@ if mode == '受試者實驗流程':
             summary_rows.append({
                 '盲測順序': sl,
                 'Baseline 開始（台灣 UTC+8）': st.session_state['baseline_datetimes'][i],
+                '影片開始（台灣 UTC+8）': st.session_state['stimulus_datetimes'][i],
+                'Recovery 開始（台灣 UTC+8）': st.session_state['recovery_datetimes'][i],
                 '現場干擾標記': m_s,
             })
         st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
@@ -1221,10 +1067,12 @@ else:
                     st.session_state['order'] = ['放鬆影片', '搞笑影片', '恐怖影片']
                     st.session_state['baseline_datetimes'] = [
                         '2026-12-17 22:47:00',
-                        '2026-12-17 22:58:00',
-                        '2026-12-17 23:09:00',
+                        '2026-12-17 22:47:00',
+                        '2026-12-17 22:47:00',
                     ]
-                    st.session_state['baseline_clocks'] = ['22:47:00', '22:58:00', '23:09:00']
+                    st.session_state['baseline_clocks'] = ['22:47:00'] * 3
+                    st.session_state['stimulus_datetimes'] = ['2026-12-17 22:50:00', '2026-12-17 22:56:00', '2026-12-17 23:02:00']
+                    st.session_state['recovery_datetimes'] = ['2026-12-17 22:53:00', '2026-12-17 22:59:00', '2026-12-17 23:05:00']
                     st.session_state['pre_ratings'] = [
                         {'愉悅': 5, '喚醒': 4, '緊張': 3, '興奮': 3, '放鬆': 4},
                         {'愉悅': 5, '喚醒': 4, '緊張': 2, '興奮': 4, '放鬆': 5},
@@ -1232,8 +1080,8 @@ else:
                     ]
                     st.session_state['post_ratings'] = [
                         {'愉悅': 7, '喚醒': 2, '緊張': 1, '興奮': 2, '放鬆': 6},
-                        {'愉悅': 8, '喚醒': 6, '緊張': 2, '興奮': 6, '放鬆': 4},
-                        {'愉悅': 2, '喚醒': 8, '緊張': 6, '興奮': 5, '放鬆': 1},
+                        {'愉悅': 7, '喚醒': 6, '緊張': 2, '興奮': 6, '放鬆': 4},
+                        {'愉悅': 2, '喚醒': 7, '緊張': 6, '興奮': 5, '放鬆': 1},
                     ]
                     st.session_state['reasons'] = ['畫面節奏舒緩', '中間橋段很好笑', '突然跳出嚇一跳']
                     st.session_state['manual_events'] = [[], [], []]
@@ -1247,6 +1095,8 @@ else:
             )
 
             pid_cur = st.text_input('匿名受試者編號', value=st.session_state['pid'])
+            if has_session:
+                st.caption('新版前測為全場共用，後測於全部影片結束後回顧。')
             if has_session:
                 st.success('✅ 已載入本場次 3 段盲測問卷（預設影片事件已從 VIDEO_SOURCES 自動帶入）')
             else:
@@ -1276,14 +1126,16 @@ else:
                         st.warning('偵測為舊版相對秒數 CSV（`time_s, heart_rate_bpm`），僅建議用於單段測試。')
 
                     if has_session and fmt == 'timestamp':
-                        st.subheader('確認 3 段影片的 Baseline 開始時間與預設事件')
+                        st.subheader('確認共同 Baseline、各影片與恢復開始時間')
                         st.caption('預設事件欄位已自動換算為「影片開播後的相對秒數」（格式：`秒數=標籤`，逗號分隔）。若現場晚按播放或有廣告，請在右側填「播放偏移（秒）」。')
                         nonce = st.session_state['session_nonce']
                         start_inputs, ev_inputs, offset_inputs = [], [], []
+                        stim_inputs, rec_inputs = [], []
+                        common_start = st.text_input('共同 Baseline 開始（UTC+8）', value=st.session_state['baseline_datetimes'][0], key=f'common_{nonce}')
 
                         h1, h2, h3, h4 = st.columns([1.2, 1.8, 2.0, 1.0])
                         h1.caption('盲測對應')
-                        h2.caption('Baseline 開始（UTC+8）')
+                        h2.caption('影片及 Recovery 開始（UTC+8）')
                         h3.caption('預設事件（相對秒數=標籤）')
                         h4.caption('播放偏移（秒）')
 
@@ -1292,12 +1144,9 @@ else:
                             preset_str = format_event_input(resolve_preset_events(cond_name))
                             c1, c2, c3, c4 = st.columns([1.2, 1.8, 2.0, 1.0])
                             c1.markdown(f"**{SLOT_LABELS[i]} → {cond_name}**")
-                            dt_str = c2.text_input(
-                                f'{SLOT_LABELS[i]} Baseline 開始時間',
-                                value=st.session_state['baseline_datetimes'][i],
-                                key=f'imp_dt_{nonce}_{i}',
-                                label_visibility='collapsed'
-                            )
+                            dt_str = common_start
+                            stim_inputs.append(c2.text_input('影片開始', value=st.session_state['stimulus_datetimes'][i], key=f'stim_{nonce}_{i}'))
+                            rec_inputs.append(c2.text_input('Recovery 開始', value=st.session_state['recovery_datetimes'][i], key=f'rec_{nonce}_{i}'))
                             ev_str = c3.text_input(
                                 f'{SLOT_LABELS[i]} 預設事件',
                                 value=preset_str,
@@ -1321,26 +1170,46 @@ else:
                                 st.caption(f"↳ {SLOT_LABELS[i]} 現場干擾標記：{m_txt}")
 
                         if st.button('🔬 分析 3 段影片並生成報告', type='primary'):
+                            if not pid_cur.strip():
+                                raise ValueError('請輸入匿名編號')
+                            if con.execute('SELECT 1 FROM sessions_v3 WHERE pid=?', (pid_cur.strip(),)).fetchone():
+                                raise ValueError('此編號已有報告，請使用新的匿名編號，避免覆蓋舊資料。')
+                            all_starts = [common_start] + [v for pair in zip(stim_inputs, rec_inputs) for v in pair]
+                            all_dt = [datetime.strptime(v, '%Y-%m-%d %H:%M:%S') for v in all_starts]
+                            if any((z-a).total_seconds() < 180 for a,z in zip(all_dt, all_dt[1:])):
+                                raise ValueError('七階段時間重疊，請確認實際時間。')
                             results = []
                             skipped_msgs = []
                             for i in range(3):
                                 cond_name = st.session_state['order'][i]
-                                dt_naive = datetime.strptime(start_inputs[i], '%Y-%m-%d %H:%M:%S')
-                                t0 = dt_naive.replace(tzinfo=TPE)
-                                rel_t = (parsed_df['dt_tpe'] - pd.Timestamp(t0)).dt.total_seconds().to_numpy()
-                                bpm_arr = parsed_df['bpm'].to_numpy()
+                                starts = [datetime.strptime(v, '%Y-%m-%d %H:%M:%S').replace(tzinfo=TPE) for v in (common_start, stim_inputs[i], rec_inputs[i])]
+                                durations = [BASELINE_SEC, STIMULUS_SEC, RECOVERY_SEC]
+                                if any((starts[j+1]-starts[j]).total_seconds() < durations[j] for j in range(2)):
+                                    raise ValueError('階段時間重疊，請確認實際時間，勿使用跳過階段的測試資料。')
+                                ts, ys = [], []
+                                for j, (start, duration) in enumerate(zip(starts, durations)):
+                                    rel = (parsed_df['dt_tpe'] - pd.Timestamp(start)).dt.total_seconds().to_numpy()
+                                    mask = (rel >= 0) & (rel < duration)
+                                    ts.extend(rel[mask] + sum(durations[:j]))
+                                    ys.extend(parsed_df['bpm'].to_numpy()[mask])
+                                rel_t = np.asarray(ts)
+                                bpm_arr = np.asarray(ys)
                                 ev_parsed = parse_event_input(ev_inputs[i])
                                 m, ev_out, ev_skipped, curve_grid, raw_pts = analyze_irregular_segment(
-                                    rel_t, bpm_arr, ev_parsed, offset_s=offset_inputs[i]
+                                    rel_t, bpm_arr, ev_parsed, offset_s=offset_inputs[i], separate_phases=True
                                 )
                                 for sk in ev_skipped:
                                     lbl_s = f" {sk['label']}" if sk.get('label') else ''
                                     skipped_msgs.append(f"{cond_name}（{sk['event_s']:.0f}s{lbl_s}：{sk['why']}）")
                                 results.append({
+                                    'scale_max': 7,
                                     'slot': SLOT_LABELS[i],
                                     'condition': cond_name,
-                                    'start_label': start_inputs[i],
+                                    'start_label': common_start,
+                                    'stimulus_start_tpe': stim_inputs[i],
+                                    'recovery_start_tpe': rec_inputs[i],
                                     'metrics': m,
+                                    'timing': {'baseline': BASELINE_SEC, 'stimulus': STIMULUS_SEC, 'recovery': RECOVERY_SEC},
                                     'pre': st.session_state['pre_ratings'][i],
                                     'post': st.session_state['post_ratings'][i],
                                     'reason': st.session_state['reasons'][i],
@@ -1354,7 +1223,7 @@ else:
                             created_str = now_tpe().strftime('%Y-%m-%d %H:%M')
                             payload = {'pid': pid_cur.strip(), 'created_at': created_str, 'results': results}
                             con.execute(
-                                'INSERT OR REPLACE INTO sessions_v3 VALUES (?,?,?)',
+                                'INSERT INTO sessions_v3 VALUES (?,?,?)',
                                 (pid_cur.strip(), created_str, json.dumps(payload, ensure_ascii=False, allow_nan=False, default=json_default))
                             )
                             con.commit()
